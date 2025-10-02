@@ -145,9 +145,9 @@ class BashKernel(Kernel):
                 if len(args) < 2:
                     raise ValueError("%%writefile -a requires a filename")
                 append = True
-                filename = args[1]
+                filename = string.Template(args[1]).substitute(os.environ)
             else:
-                filename = args[0]
+                filename = string.Template(args[0]).substitute(os.environ)
 
             mode = "a" if append else "w"
             with open(filename, mode) as f:
