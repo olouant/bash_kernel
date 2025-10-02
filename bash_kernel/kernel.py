@@ -7,6 +7,7 @@ import os.path
 import uuid
 import random
 import string
+import shlex
 
 import re
 import signal
@@ -74,6 +75,33 @@ class IREPLWrapper(replwrap.REPLWrapper):
         # Prompt received, so return normally
         return pos
 
+
+class MagicRegistry:
+    def __init__(self):
+        self.cell_magics = {}
+        self.line_magics = {}
+
+    def register_cell(self, name, func):
+        self.cell_magics[name] = func
+
+    def register_line(self, name, func):
+        self.line_magics[name] = func
+
+    def is_magic(self, code):
+        # Detect %% for cell magics
+        if code.startswith("%%"):
+            first_line = code.split("\n", 1)[0]
+            parts = shlex.split(first_line[2:])
+            if parts:
+                return ("cell", parts[0], parts[1:], code.split("\n", 1)[1] if "\n" in code else "")
+        # Detect % for line magics
+        elif code.startswith("%"):
+            parts = shlex.split(code[1:])
+            if parts:
+                return ("line", parts[0], parts[1:], "")
+        return None
+
+
 class BashKernel(Kernel):
     implementation = 'bash_kernel'
     implementation_version = __version__
@@ -103,6 +131,38 @@ class BashKernel(Kernel):
         Kernel.__init__(self, **kwargs)
         self._start_bash()
         self._known_display_ids = set()
+
+        self.magics = MagicRegistry()
+        self._register_default_magics()
+
+    def _register_default_magics(self):
+        def writefile_magic(args, body):
+            if not args:
+                raise ValueError("%%writefile requires a filename")
+
+            append = False
+            if args[0] == "-a":
+                if len(args) < 2:
+                    raise ValueError("%%writefile -a requires a filename")
+                append = True
+                filename = args[1]
+            else:
+                filename = args[0]
+
+            mode = "a" if append else "w"
+            with open(filename, mode) as f:
+                f.write(body if body.endswith("\n") else body + "\n")
+
+            action = "Appending to" if append else "Writing"
+            return f"{action} {filename}\n"
+
+        self.magics.register_cell("writefile", writefile_magic)
+
+        # Example: %pwd
+        def pwd_magic(args):
+            return os.getcwd() + "\n"
+
+        self.magics.register_line("pwd", pwd_magic)
 
     def _start_bash(self):
         # Signal handlers are inherited by forked processes, and we can't easily
@@ -186,10 +246,35 @@ class BashKernel(Kernel):
     def do_execute(self, code, silent, store_history=True,
                    user_expressions=None, allow_stdin=False):
         self.silent = silent
+
+        
+
         if not code.strip():
             return {'status': 'ok', 'execution_count': self.execution_count,
                     'payload': [], 'user_expressions': {}}
 
+        magic = self.magics.is_magic(code)
+        if magic:
+            kind, name, args, body = magic
+            try:
+                if kind == "cell" and name in self.magics.cell_magics:
+                    result = self.magics.cell_magics[name](args, body)
+                elif kind == "line" and name in self.magics.line_magics:
+                    result = self.magics.line_magics[name](args)
+                else:
+                    raise ValueError(f"Unknown magic: %{name}")
+            except Exception as e:
+                return {'status': 'error',
+                        'ename': type(e).__name__,
+                        'evalue': str(e),
+                        'traceback': []}
+
+            if not silent and result:
+                stream_content = {'name': 'stdout', 'text': result}
+                self.send_response(self.iopub_socket, 'stream', stream_content)
+
+            return {'status': 'ok', 'execution_count': self.execution_count,
+                    'payload': [], 'user_expressions': {}}
         
         if code.strip().endswith("\\"):
             error_content = {
